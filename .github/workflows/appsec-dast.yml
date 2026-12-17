@@ -1,0 +1,150 @@
+# =============================================================================
+# AppSec scan (DAST): starts the app and attacks it while it runs, with OWASP ZAP.
+#
+# Separate from the SAST + SCA workflow on purpose: DAST needs a running app, takes longer and
+# usually runs on demand or nightly, not on every push. Start it from demo-run.sh (step 11 or
+# --dast), or in GitHub: Actions > "AppSec scan (DAST)" > Run workflow.
+#
+#   baseline  passive scan: crawls the app and checks responses, sends no attacks (~2-5 min)
+#   full      active scan: also attacks every page and parameter (~15-30 min, capped by max_minutes)
+#
+# What gets scanned (repo variables; demo-run.sh sets them from .env):
+#   DAST_APP_IMAGE   Docker image to start; "build" = build the repo's own Dockerfile.
+#                    Default: the published OWASP Juice Shop image.
+#   DAST_APP_PORT    port the app listens on inside the container (default 3000)
+#   DAST_TARGET_URL  scan this URL instead of starting a container (e.g. a test site you own)
+#
+# Results:
+#   1. the run's Summary page shows totals by severity and the alerts found
+#   2. the "appsec-dast-report" artifact is the exportable report: report.html, report.md,
+#      findings.csv, findings.json, plus ZAP's own HTML/Markdown/JSON reports in raw/
+#
+# The scan reports findings; it does not fail the build. Actions are pinned to full commit SHAs
+# and the ZAP image to its digest.
+# =============================================================================
+name: AppSec scan (DAST)
+
+on:
+  workflow_dispatch:
+    inputs:
+      scan_type:
+        description: "Scan type"
+        type: choice
+        options: [ baseline, full ]
+        default: baseline
+      target_url:
+        description: "Optional: scan this URL instead of starting the app (only sites you own or may test)"
+        type: string
+        default: ""
+      max_minutes:
+        description: "Full scan: stop the active scan after this many minutes"
+        type: string
+        default: "20"
+  # Nightly run (optional): remove the "#" from the two lines below.
+  # schedule:
+  #   - cron: "0 3 * * *"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: appsec-dast-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  ZAP_IMAGE: "zaproxy/zap-stable@sha256:d0fa70b1d435b883ed66ab97f8b50a5406dc75e9fbaeef80a8884293c8f9437c"  # ZAP 2.17.1
+  APP_IMAGE: ${{ vars.DAST_APP_IMAGE || 'juice-shop/juice-shop' }}
+  APP_PORT: ${{ vars.DAST_APP_PORT || '3000' }}
+  TARGET_URL: ${{ inputs.target_url || vars.DAST_TARGET_URL }}
+  SCAN_TYPE: ${{ inputs.scan_type || 'baseline' }}
+  MAX_MINUTES: ${{ inputs.max_minutes || '60' }}
+
+jobs:
+  dast:
+    name: DAST (OWASP ZAP)
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Start the app
+        id: app
+        run: |
+          if [ -n "$TARGET_URL" ]; then
+            echo "Scanning $TARGET_URL (no app started here)"
+            echo "url=$TARGET_URL" >> "$GITHUB_OUTPUT"
+            echo "what=$TARGET_URL" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          image="$APP_IMAGE"
+          if [ "$image" = none ]; then
+            echo "::error::No DAST target: set the repo variable DAST_APP_IMAGE (an image, or 'build') or DAST_TARGET_URL"
+            exit 1
+          fi
+          if [ "$image" = build ]; then
+            [ -f Dockerfile ] || { echo "::error::DAST_APP_IMAGE=build but the repo has no Dockerfile"; exit 1; }
+            echo "Building the app from this repo's Dockerfile..."
+            docker build -q -t dast-target .
+            image=dast-target
+            echo "what=the app built from this commit (${GITHUB_SHA::7})" >> "$GITHUB_OUTPUT"
+          else
+            docker pull -q "$image"
+            echo "what=$image" >> "$GITHUB_OUTPUT"
+          fi
+          docker run -d --name dast-target -p "${APP_PORT}:${APP_PORT}" "$image"
+          url="http://localhost:${APP_PORT}"
+          echo "Waiting for $url ..."
+          for i in $(seq 1 60); do
+            if curl -sf -o /dev/null "$url"; then echo "App is up after $((i * 5))s"; break; fi
+            if [ "$i" = 60 ]; then echo "::error::The app did not answer on $url"; docker logs dast-target | tail -50; exit 1; fi
+            sleep 5
+          done
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+
+      - name: ZAP ${{ env.SCAN_TYPE }} scan
+        env:
+          URL: ${{ steps.app.outputs.url }}
+        run: |
+          mkdir -p zap && chmod 777 zap   # the ZAP container runs as its own user
+          if [ "$SCAN_TYPE" = full ]; then
+            script=zap-full-scan.py; extra=(-T "$MAX_MINUTES")
+          else
+            script=zap-baseline.py; extra=()
+          fi
+          # -j: also crawl with the AJAX spider (a real browser), so single-page apps like Juice Shop
+          #     are explored properly. -I: warnings don't fail the scan. Exit 0-2 = finished, 3 = error.
+          rc=0
+          docker run --rm --network host -v "$PWD/zap:/zap/wrk:rw" "$ZAP_IMAGE" \
+            "$script" -t "$URL" -m 2 -j "${extra[@]}" -I \
+            -J "zap-$SCAN_TYPE.json" -r "zap-$SCAN_TYPE.html" -w "zap-$SCAN_TYPE.md" || rc=$?
+          if [ "$rc" -gt 2 ] || [ ! -s "zap/zap-$SCAN_TYPE.json" ]; then echo "::error::ZAP failed (exit $rc)"; exit 1; fi
+
+      - name: Build report (job summary + exportable files)
+        env:
+          WHAT: ${{ steps.app.outputs.what }}
+          URL: ${{ steps.app.outputs.url }}
+        run: |
+          label="baseline (passive)"; [ "$SCAN_TYPE" = full ] && label="full (active)"
+          python3 scripts/dast_report.py \
+            --results zap \
+            --out dast-report \
+            --title "DAST scan: ${GITHUB_REPOSITORY}" \
+            --context "${WHAT} at ${URL}, ${label} scan, run #${GITHUB_RUN_NUMBER}" \
+            --scan "$label" \
+            --run-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            --summary "$GITHUB_STEP_SUMMARY"
+          mkdir -p dast-report/raw
+          cp zap/zap-* dast-report/raw/
+
+      - name: App log (if the app was started here)
+        if: always()
+        run: docker logs dast-target > app.log 2>&1 && tail -20 app.log || echo "No app container."
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: appsec-dast-report
+          path: dast-report/
+          if-no-files-found: warn

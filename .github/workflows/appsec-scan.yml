@@ -1,0 +1,208 @@
+# =============================================================================
+# AppSec scan: SAST + SCA on every push to the default branch (demo-run.sh sets the
+# branch below when it adds this file).
+#
+#   SAST  Semgrep CE (code rules) + Gitleaks (hard-coded secrets), optional CodeQL
+#   SCA   OSV-Scanner (known-vulnerable open-source dependencies, all lockfiles)
+#
+# Results:
+#   1. the run's Summary page shows totals by tool and severity, plus the top findings
+#   2. the "appsec-report" artifact is the exportable report:
+#      report.html (open in a browser / print to PDF), report.md, findings.csv, findings.json,
+#      and the raw SARIF/JSON from every scanner
+#
+# The scan reports findings; it does not fail the build.
+# CodeQL (deep SAST, ~10-15 min) is off by default: tick "Also run CodeQL" when running the
+# workflow by hand, or set the repo variable APPSEC_RUN_CODEQL=true to run it on every push.
+#
+# Third-party actions are pinned to full commit SHAs (tag in the trailing comment), and the
+# scanner binaries are pinned by version and SHA-256.
+# =============================================================================
+name: AppSec scan (SAST + SCA)
+
+on:
+  push:
+    branches: [ main ]
+  workflow_dispatch:
+    inputs:
+      codeql:
+        description: "Also run CodeQL (adds ~10-15 min)"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+concurrency:
+  group: appsec-scan-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  SEMGREP_VERSION: "1.189.0"
+  # Per-repo settings come from repo variables (demo-run.sh sets them); the fallbacks are for Juice Shop.
+  SEMGREP_CONFIGS: ${{ vars.SEMGREP_CONFIGS || 'p/javascript p/typescript p/nodejs p/owasp-top-ten' }}
+  SCAN_EXCLUDES: ${{ vars.SCAN_EXCLUDES || 'test frontend/src/assets *.spec.ts' }}
+  GITLEAKS_VERSION: "8.30.1"
+  GITLEAKS_SHA256: "551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb"  # gitleaks_8.30.1_linux_x64.tar.gz
+  OSV_SCANNER_VERSION: "2.7.1"
+  OSV_SCANNER_SHA256: "fb7dab19a8bd9bbe5c3189f09d4b7ee1820c9553a23bac202648a56efd2f6ee8"  # osv-scanner_linux_amd64
+
+jobs:
+  sast:
+    name: SAST (Semgrep + secrets)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install Semgrep CE and Gitleaks
+        run: |
+          pipx install "semgrep==${SEMGREP_VERSION}"
+          curl -sSLo /tmp/gitleaks.tgz "https://github.com/gitleaks/gitleaks/releases/download/v${GITLEAKS_VERSION}/gitleaks_${GITLEAKS_VERSION}_linux_x64.tar.gz"
+          echo "${GITLEAKS_SHA256}  /tmp/gitleaks.tgz" | sha256sum -c -
+          sudo tar xzf /tmp/gitleaks.tgz -C /usr/local/bin gitleaks
+
+      # Two modes, picked by the repo secret SEMGREP_APP_TOKEN (an "Agent (CI)" API token):
+      #   secret set   -> `semgrep ci`: rules come from your Semgrep AppSec Platform policies and the
+      #                   findings are also sent to semgrep.dev (like a Veracode API credential).
+      #   no secret    -> free Semgrep CE scan with the rule packs in SEMGREP_CONFIGS.
+      # Both write the same SARIF file, so the report job works either way.
+      - name: Semgrep (code vulnerabilities)
+        env:
+          SEMGREP_APP_TOKEN: ${{ secrets.SEMGREP_APP_TOKEN }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/results"
+          set -f   # keep patterns like *.spec.ts literal
+          ex=""
+          for e in $SCAN_EXCLUDES; do ex="$ex --exclude $e"; done
+          if [ -n "$SEMGREP_APP_TOKEN" ]; then
+            echo "Semgrep mode: AppSec Platform (semgrep ci, rules from your Semgrep policies)"
+            rc=0
+            semgrep ci --code $ex --sarif-output="$RUNNER_TEMP/results/semgrep.sarif" || rc=$?
+            # 0 = no findings, 1 = findings (reported, not a failure here); anything else is an error
+            if [ "$rc" -gt 1 ]; then echo "::error::semgrep ci failed (exit $rc). 13 = invalid token."; exit "$rc"; fi
+            echo "Semgrep: **AppSec Platform** mode (\`semgrep ci\`). Findings are also on semgrep.dev." >> "$GITHUB_STEP_SUMMARY"
+          else
+            unset SEMGREP_APP_TOKEN
+            echo "Semgrep mode: Community Edition (no SEMGREP_APP_TOKEN secret)"
+            args=""
+            for c in $SEMGREP_CONFIGS; do args="$args --config $c"; done
+            semgrep scan $args $ex --metrics off --sarif --output "$RUNNER_TEMP/results/semgrep.sarif"
+          fi
+
+      - name: Gitleaks (hard-coded secrets)
+        run: |
+          gitleaks dir . --redact --no-banner --exit-code 0 \
+            --report-format sarif --report-path "$RUNNER_TEMP/results/gitleaks.sarif"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: results-sast
+          path: ${{ runner.temp }}/results/
+
+  codeql:
+    name: SAST (CodeQL, optional)
+    if: vars.APPSEC_RUN_CODEQL == 'true' || inputs.codeql == true
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      security-events: write
+      actions: read
+      packages: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # CodeQL skips the same paths as the other scanners (SCAN_EXCLUDES).
+      - name: CodeQL config from SCAN_EXCLUDES
+        run: |
+          set -f
+          {
+            echo "paths-ignore:"
+            for e in $SCAN_EXCLUDES; do
+              case "$e" in \**) echo "  - '**/$e'" ;; *) echo "  - '$e'" ;; esac
+            done
+          } > .appsec-codeql-config.yml
+          cat .appsec-codeql-config.yml
+      - uses: github/codeql-action/init@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          languages: ${{ vars.CODEQL_LANGUAGES || 'javascript-typescript' }}
+          build-mode: none
+          queries: security-extended
+          config-file: ./.appsec-codeql-config.yml
+      - uses: github/codeql-action/analyze@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
+        with:
+          category: codeql
+          upload: never
+          output: ${{ runner.temp }}/results
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: results-codeql
+          path: ${{ runner.temp }}/results/
+
+  sca:
+    name: SCA (OSV-Scanner)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Install OSV-Scanner
+        run: |
+          curl -sSLo /tmp/osv-scanner "https://github.com/google/osv-scanner/releases/download/v${OSV_SCANNER_VERSION}/osv-scanner_linux_amd64"
+          echo "${OSV_SCANNER_SHA256}  /tmp/osv-scanner" | sha256sum -c -
+          sudo install -m 0755 /tmp/osv-scanner /usr/local/bin/osv-scanner
+
+      - name: OSV-Scanner (vulnerable dependencies in every lockfile)
+        run: |
+          mkdir -p "$RUNNER_TEMP/results"
+          out="$RUNNER_TEMP/results/osv-scanner.json"
+          # Exit code 1 only means "vulnerabilities found"; anything else is a real error.
+          set +e
+          osv-scanner scan source --recursive --format json --output "$out" .
+          rc=$?
+          set -e
+          if [ "$rc" -gt 1 ] || [ ! -s "$out" ]; then echo "::error::OSV-Scanner failed (exit $rc)"; exit 1; fi
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: results-sca
+          path: ${{ runner.temp }}/results/
+
+  report:
+    name: Report
+    needs: [ sast, codeql, sca ]
+    if: always() && !cancelled()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: scripts
+
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: results-*
+          merge-multiple: true
+          path: results
+
+      - name: Build report (job summary + exportable files)
+        env:
+          CODEQL_RESULT: ${{ needs.codeql.result }}
+        run: |
+          python3 scripts/appsec_report.py \
+            --results results \
+            --out appsec-report \
+            --workspace "$GITHUB_WORKSPACE" \
+            --title "AppSec scan: ${GITHUB_REPOSITORY}" \
+            --context "Commit ${GITHUB_SHA::7} on ${GITHUB_REF_NAME}, run #${GITHUB_RUN_NUMBER}, CodeQL: ${CODEQL_RESULT}" \
+            --run-url "${GITHUB_SERVER_URL}/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}" \
+            --summary "$GITHUB_STEP_SUMMARY"
+          cp -r results appsec-report/raw
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: appsec-report
+          path: appsec-report/
